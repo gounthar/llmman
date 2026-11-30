@@ -198,6 +198,20 @@ carries one). Bodies up to 200 MiB are accepted. A llama-server is given
 a transcription `prompt` if the request has none (not for LFM2 models,
 which have their own).
 
+A llama-server's audio encoder reads 30 s at a time, and a longer clip sent
+whole comes back as a few sentences with no error; Voxtral Mini was already
+thin from about 20 s. So an upload of more than 15 s is cut into chunks of at
+most 15 s, each cut at the quietest point in the last 3 s of its chunk. The
+chunks go to the model in order, each asking for `temperature` 0 unless the
+request sets one, and come back as one transcript: the texts joined by a
+space and `usage` summed. `response_format` `json` (the default) and `text`
+are chunked, as is any PCM WAV, and mp3, m4a, ogg, webm, flac and aac when an
+`ffmpeg` is installed (converted to 16 kHz mono WAV first). Everything else,
+a `stream`, and `verbose_json`, `srt` and `vtt` (whose timestamps would need an
+offset per chunk) are sent whole, as are clips of 15 s or less. A chunk the
+model refuses ends the request with that error. A speech worker (Canary)
+clips its own audio and is sent the upload whole.
+
 `/v1/audio/speech` and `/tts` are pass-throughs to the text-to-speech models
 llama-server serves: LFM3-Omni, LFM3-Audio, Soprano, Qwen3-TTS, Chatterbox,
 ZONOS3 (llama.cpp `b12425` or later), Drama 3 and the rest of

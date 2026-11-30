@@ -16,7 +16,7 @@ use super::test_support::{
     headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
     remote_target_on, rendered_registry, running_model_fixture, running_model_fixture_with_engine,
     serve_router, serve_router_with, shell_token_protocol, test_inner, test_state, test_state_at,
-    test_state_with_budget, ws_upgrade, HOSTED, PAIR, SHELL_TOKEN,
+    test_state_with_budget, ws_upgrade, Part, HOSTED, PAIR, SHELL_TOKEN,
 };
 use super::*;
 
@@ -8892,6 +8892,184 @@ async fn a_speech_workers_reply_passes_through_unchanged() {
         assert_eq!(resp.status(), status);
         assert_eq!(resp.json::<serde_json::Value>().await.unwrap(), body);
     }
+}
+
+/// A stand-in llama-server that answers each transcription with
+/// `chunk <n>` (`n` counting its requests from 1), as JSON or, for
+/// `text`, plain text; `fail_on` is the request it refuses with a 500.
+/// Returns its port and the audio (data bytes) of each request it got.
+async fn fake_llama_transcriber(
+    text: bool,
+    fail_on: Option<usize>,
+) -> (u16, Arc<std::sync::Mutex<Vec<usize>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let app = Router::new()
+        .route("/props", get(|| async { Json(serde_json::json!({})) }))
+        .route(
+            "/v1/audio/transcriptions",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let log = log.clone();
+                async move {
+                    let parts = multipart_parts(&body, &headers).await;
+                    let file = parts.iter().find(|p| p.0 == "file").unwrap();
+                    let n = {
+                        let mut log = log.lock().unwrap();
+                        log.push(file.3.len());
+                        log.len()
+                    };
+                    if fail_on == Some(n) {
+                        let error = serde_json::json!({"error": {"message": "decode failed"}});
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+                    }
+                    if text {
+                        return format!("chunk {n}").into_response();
+                    }
+                    Json(serde_json::json!({
+                        "type": "transcript.text.done",
+                        "text": format!("chunk {n}"),
+                        "usage": {"type": "tokens", "input_tokens": 100, "output_tokens": 2},
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, seen)
+}
+
+/// POSTs `secs` of 8 kHz audio to the daemon for the llama-server `model`.
+async fn post_long_transcription(
+    base: &str,
+    secs: usize,
+    extra: &[(&str, &str)],
+) -> reqwest::Response {
+    let pcm: Vec<f32> = (0..secs * 8000)
+        .map(|i| (i as f32 * 0.05).sin() * 0.3)
+        .collect();
+    let wav = crate::mediagen::encode::wav(&pcm, 1, 8000);
+    let mut parts: Vec<Part> = vec![
+        ("model", None, b"voxtral"),
+        ("file", Some(("a.wav", "audio/wav")), &wav),
+    ];
+    for (name, value) in extra {
+        parts.push((name, None, value.as_bytes()));
+    }
+    let (body, headers) = multipart_upload(&parts);
+    stand_in_client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", headers["content-type"].clone())
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// What the stand-in joins `n` chunks' replies into.
+fn joined_chunks(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("chunk {i}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Audio past the window goes to a llama-server in order, in chunks, and
+/// comes back as one transcript; a short clip is one request as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_transcription_is_chunked_and_joined() {
+    let (port, seen) = fake_llama_transcriber(false, None).await;
+    let state = test_state();
+    mark_loaded(&state, "voxtral", Engine::LlamaServer, port).await;
+    let base = serve_router(state).await;
+
+    let window = super::audio_chunks::WINDOW_SECS;
+    let long = 4 * window + 10;
+    let resp = post_long_transcription(&base, long, &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["type"], "transcript.text.done");
+    let bytes: Vec<usize> = std::mem::take(&mut *seen.lock().unwrap());
+    // the chunks are cut at the quietest point before the window, so there
+    // may be more than the ceil-division, never fewer
+    let chunks = bytes.len();
+    assert!(chunks >= long.div_ceil(window), "{bytes:?}");
+    assert_eq!(body["text"], joined_chunks(chunks));
+    assert_eq!(body["usage"]["input_tokens"], 100 * chunks);
+    assert_eq!(body["usage"]["output_tokens"], 2 * chunks);
+    // the whole audio as 16-bit samples, plus a 44-byte header per chunk
+    assert_eq!(bytes.iter().sum::<usize>(), long * 8000 * 2 + chunks * 44);
+    assert!(
+        bytes.iter().all(|b| *b <= window * 8000 * 2 + 44),
+        "{bytes:?}"
+    );
+
+    let resp = post_long_transcription(&base, window / 2, &[]).await;
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["text"], "chunk 1");
+    assert_eq!(body["usage"]["input_tokens"], 100);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// `text` is joined too; a format that is not chunked, and a stream, are
+/// one request with the whole audio.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_text_transcription_is_joined_and_other_formats_are_not_chunked() {
+    let (port, seen) = fake_llama_transcriber(true, None).await;
+    let state = test_state();
+    mark_loaded(&state, "voxtral", Engine::LlamaServer, port).await;
+    let base = serve_router(state).await;
+
+    let long = 4 * super::audio_chunks::WINDOW_SECS + 10;
+    let resp = post_long_transcription(&base, long, &[("response_format", "text")]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let text = resp.text().await.unwrap();
+    let chunks = seen.lock().unwrap().len();
+    assert!(
+        chunks >= long.div_ceil(super::audio_chunks::WINDOW_SECS),
+        "{chunks}"
+    );
+    assert_eq!(text, joined_chunks(chunks));
+    seen.lock().unwrap().clear();
+
+    for extra in [("response_format", "srt"), ("stream", "true")] {
+        let resp = post_long_transcription(&base, long, &[extra]).await;
+        assert_eq!(resp.text().await.unwrap(), "chunk 1", "{extra:?}");
+        let sent = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(sent, [long * 8000 * 2 + 44], "{extra:?}");
+    }
+}
+
+/// A chunk the backend refuses is the reply, not a transcript of the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_chunk_is_the_backends_error() {
+    let (port, seen) = fake_llama_transcriber(false, Some(2)).await;
+    let state = test_state();
+    mark_loaded(&state, "voxtral", Engine::LlamaServer, port).await;
+    let base = serve_router(state).await;
+
+    let resp = post_long_transcription(&base, 70, &[]).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["message"], "decode failed");
+    assert_eq!(seen.lock().unwrap().len(), 2, "no chunk after the failure");
+}
+
+/// Only a llama-server is sent chunks: a speech worker clips its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speech_worker_is_sent_long_audio_whole() {
+    let (port, seen) = fake_llama_transcriber(false, None).await;
+    let state = test_state();
+    mark_loaded(&state, "voxtral", Engine::Speech, port).await;
+    let base = serve_router(state).await;
+    let resp = post_long_transcription(&base, 70, &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(*seen.lock().unwrap(), [70 * 8000 * 2 + 44]);
 }
 
 async fn get_json(base: &str, path_and_query: &str) -> (StatusCode, serde_json::Value) {
