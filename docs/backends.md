@@ -202,7 +202,7 @@ a server image, so `bin`, `docker` and `podman` have nothing to run: use
 `--runtime path` with a `llama-server` you built yourself on `PATH` (`auto`
 falls back to it). llmman itself ships a riscv64 release binary,
 `llmman-riscv64gc-unknown-linux-gnu`: cross-compiled in CI on a best-effort
-basis, so a release can lack it, and built against glibc 2.39, not the
+basis, so a release can lack it, and built against glibc 2.35, not the
 2.28 of the other Linux binaries.
 
 ### Mirroring the llama.cpp release
